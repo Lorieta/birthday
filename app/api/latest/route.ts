@@ -1,4 +1,3 @@
-import { connection } from "next/server";
 import {
   checkDeviceAuthorization,
   DEVICE_LATEST_KEY,
@@ -10,8 +9,6 @@ import {
 const NO_STORE = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request) {
-  await connection();
-
   const authorization = checkDeviceAuthorization(request, "device");
   if (authorization === "unconfigured") {
     return new Response("Device access is not configured.", {
@@ -50,10 +47,10 @@ export async function GET(request: Request) {
       });
     }
 
-    const photo = await store.get(`${DEVICE_PHOTO_PREFIX}${latest.id}`, {
+    const photo = (await store.get(`${DEVICE_PHOTO_PREFIX}${latest.id}`, {
       consistency: "strong",
       type: "arrayBuffer",
-    });
+    })) as ArrayBuffer | null;
     if (photo === null) {
       return new Response("No photo available.", {
         status: 404,

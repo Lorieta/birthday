@@ -1,4 +1,3 @@
-import { connection } from "next/server";
 import {
   checkDeviceAuthorization,
   DEVICE_LATEST_KEY,
@@ -8,8 +7,6 @@ import {
 const NO_STORE = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request) {
-  await connection();
-
   const authorization = checkDeviceAuthorization(request, "upload");
   if (authorization === "unconfigured") {
     return Response.json(

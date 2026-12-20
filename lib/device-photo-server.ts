@@ -12,8 +12,130 @@ export interface LatestDevicePhoto {
   createdAt: string;
 }
 
-export const devicePhotoStore = () =>
-  getStore({ name: "device", consistency: "strong" });
+interface StoredEntry {
+  data: unknown;
+  etag?: string;
+  metadata?: Record<string, unknown>;
+}
+
+interface BlobEntry {
+  key: string;
+  metadata?: Record<string, unknown>;
+}
+
+interface Storage {
+  get: (
+    key: string,
+    opts?: { consistency?: string; type?: "json" | "arrayBuffer" },
+  ) => Promise<unknown | null>;
+  set: (
+    key: string,
+    value: ArrayBuffer,
+    opts?: { metadata?: Record<string, unknown> },
+  ) => Promise<void>;
+  getMetadata: (
+    key: string,
+    opts?: { consistency?: string },
+  ) => Promise<{ exists: boolean; metadata?: Record<string, unknown> } | null>;
+  delete: (key: string) => Promise<void>;
+  getWithMetadata: (
+    key: string,
+    opts?: { consistency?: string; type?: "json" | "arrayBuffer" },
+  ) => Promise<{ data: unknown; etag?: string; metadata?: Record<string, unknown> } | null>;
+  setJSON: (
+    key: string,
+    value: unknown,
+    opts?: { onlyIfMatch?: string; onlyIfNew?: boolean },
+  ) => Promise<{ modified: boolean }>;
+  list: (opts?: { prefix?: string }) => Promise<{ blobs: BlobEntry[] }>;
+}
+
+// In-memory fallback store for local development when Netlify Blobs
+// is not configured (no NETLIFY_BLOBS_SITE_ID / token available).
+function createLocalStore(): Storage {
+  const store = new Map<string, StoredEntry>();
+  let etagCounter = 0;
+
+  const nowIso = () => new Date().toISOString();
+
+  return {
+    async get(key, opts) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const type = opts?.type ?? "json";
+      if (type === "arrayBuffer") {
+        const buf = entry.data as ArrayBuffer;
+        return buf ? buf.slice(0) : null;
+      }
+      return entry.data ?? null;
+    },
+    async set(key, value, opts) {
+      store.set(key, {
+        data: value.slice(0),
+        metadata: opts?.metadata,
+      });
+    },
+    async getMetadata(key, opts) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return { exists: true, metadata: entry.metadata };
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+    async getWithMetadata(key, opts) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const type = opts?.type ?? "json";
+      const data = type === "arrayBuffer"
+        ? (entry.data as ArrayBuffer).slice(0)
+        : entry.data;
+      return { data, etag: entry.etag, metadata: entry.metadata };
+    },
+    async setJSON(key, value, opts) {
+      const current = store.get(key);
+      if (opts?.onlyIfMatch && current?.etag !== opts.onlyIfMatch) {
+        return { modified: false };
+      }
+      if (opts?.onlyIfNew && current) {
+        return { modified: false };
+      }
+      const etag = String(++etagCounter);
+      store.set(key, { data: value, etag });
+      return { modified: true };
+    },
+    async list(opts) {
+      const prefix = opts?.prefix ?? "";
+      const blobs: BlobEntry[] = [];
+      for (const [key, entry] of store) {
+        if (key.startsWith(prefix)) {
+          blobs.push({ key, metadata: entry.metadata });
+        }
+      }
+      blobs.sort((a, b) => b.key.localeCompare(a.key));
+      return { blobs };
+    },
+  };
+}
+
+let netlifyStore: Storage | null = null;
+let localStore: Storage | null = null;
+
+export const devicePhotoStore = (): Storage => {
+  if (netlifyStore) return netlifyStore;
+  if (localStore) return localStore;
+
+  // Try Netlify Blobs; fall back to in-memory store when not configured
+  // (e.g. local development without NETLIFY_BLOBS_SITE_ID / token).
+  try {
+    const blobStore = getStore({ name: "device", consistency: "strong" });
+    netlifyStore = blobStore as unknown as Storage;
+    return netlifyStore;
+  } catch {
+    localStore = createLocalStore();
+    return localStore;
+  }
+};
 
 export function constantTimeEqual(left: string, right: string) {
   const leftHash = createHash("sha256").update(left).digest();
@@ -131,7 +253,7 @@ export async function readBoundedUpload(request: Request) {
 }
 
 export async function updateLatestIfNewer(
-  store: ReturnType<typeof devicePhotoStore>,
+  store: Storage,
   candidate: LatestDevicePhoto,
 ) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
