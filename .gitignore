@@ -43,3 +43,6 @@ next-env.d.ts
 
 # Local Netlify folder
 .netlify
+
+# ESP32 local secrets
+esp32/latest_photo/secrets.h
