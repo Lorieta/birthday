@@ -1,0 +1,7 @@
+-Wno-frame-address
+-mlongcalls
+-fno-builtin-memcpy
+-fno-builtin-memset
+-fno-builtin-bzero
+"-specs=C:/Users/User/Desktop/ESP32/build/specs/picolibc.specs"
+-D__PICOLIBC_ERRNO_FUNCTION=__errno

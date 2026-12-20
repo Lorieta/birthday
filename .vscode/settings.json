@@ -1,0 +1,6 @@
+{
+    "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf",
+    "idf.port": "COM3",
+    "idf.flashType": "UART",
+    "cmake.sourceDirectory": "C:/Users/User/Projects/birthday/esp32"
+}

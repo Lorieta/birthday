@@ -1,0 +1,28 @@
+menu "Birthday Pin"
+
+config WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+
+config WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+
+config BACKEND_URL
+    string "Latest photo URL"
+    default ""
+    help
+        Full HTTPS URL, for example https://your-site.netlify.app/api/latest
+
+config DEVICE_TOKEN
+    string "Device API token"
+    default ""
+    help
+        Must match the deployed site's DEVICE_TOKEN environment variable.
+
+config PHOTO_POLL_INTERVAL_MS
+    int "Photo poll interval (milliseconds)"
+    range 5000 3600000
+    default 30000
+
+endmenu

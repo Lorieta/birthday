@@ -69,9 +69,10 @@ export async function DELETE(
         });
         const previousId = previous.key.slice(DEVICE_PHOTO_PREFIX.length);
         if (previousEntry && isDevicePhotoId(previousId)) {
+          const metadata = previousEntry.metadata ?? {};
           const createdAt =
-            typeof previousEntry.metadata.createdAt === "string"
-              ? previousEntry.metadata.createdAt
+            typeof metadata.createdAt === "string"
+              ? metadata.createdAt
               : new Date(Number(previousId.slice(0, 13))).toISOString();
           await store.setJSON(
             DEVICE_LATEST_KEY,

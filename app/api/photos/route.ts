@@ -6,10 +6,55 @@ import {
   isBaselineDeviceJpeg,
   MAX_DEVICE_PHOTO_BYTES,
   readBoundedUpload,
+  type LatestDevicePhoto,
   updateLatestIfNewer,
 } from "@/lib/device-photo-server";
 
 const NO_STORE = { "Cache-Control": "no-store" };
+
+export async function GET(request: Request) {
+  const authorization = checkDeviceAuthorization(request, "device");
+  if (authorization === "unconfigured") {
+    return new Response("Device access is not configured.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+  if (authorization === "unauthorized") {
+    return new Response("Unauthorized.", { status: 401, headers: NO_STORE });
+  }
+
+  try {
+    const store = devicePhotoStore();
+    const { blobs } = await store.list({ prefix: DEVICE_PHOTO_PREFIX });
+
+    const photos = blobs
+      .map((blob) => {
+        const id = blob.key.slice(DEVICE_PHOTO_PREFIX.length);
+        const metadata = blob.metadata ?? {};
+        return {
+          id,
+          createdAt:
+            typeof metadata.createdAt === "string"
+              ? metadata.createdAt
+              : new Date(Number(id.slice(0, 13))).toISOString(),
+        };
+      })
+      .filter((p) => /^\d{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.id))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return new Response(JSON.stringify({ photos }), {
+      status: 200,
+      headers: { ...NO_STORE, "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("Failed to list device photos:", error);
+    return new Response("Could not list device photos.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+}
 
 export async function POST(request: Request) {
   const authorization = checkDeviceAuthorization(request, "upload");
