@@ -1,0 +1,171 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { getStore } from "@netlify/blobs";
+
+export const MAX_DEVICE_PHOTO_BYTES = 40_000;
+export const DEVICE_PHOTO_WIDTH = 128;
+export const DEVICE_PHOTO_HEIGHT = 160;
+export const DEVICE_PHOTO_PREFIX = "photos/";
+export const DEVICE_LATEST_KEY = "meta/latest";
+
+export interface LatestDevicePhoto {
+  id: string;
+  createdAt: string;
+}
+
+export const devicePhotoStore = () =>
+  getStore({ name: "device", consistency: "strong" });
+
+export function constantTimeEqual(left: string, right: string) {
+  const leftHash = createHash("sha256").update(left).digest();
+  const rightHash = createHash("sha256").update(right).digest();
+  return timingSafeEqual(leftHash, rightHash);
+}
+
+export function checkDeviceAuthorization(
+  request: Request,
+  kind: "device" | "upload",
+): "authorized" | "unauthorized" | "unconfigured" {
+  const secretName = kind === "device" ? "DEVICE_TOKEN" : "UPLOAD_SECRET";
+  const expected = process.env[secretName];
+  if (!expected) return "unconfigured";
+
+  const authorization =
+    kind === "device"
+      ? request.headers.get("authorization") ?? ""
+      : request.headers.get("x-upload-secret") ?? "";
+  const supplied =
+    kind === "device"
+      ? authorization.match(/^Bearer\s+(.+)$/i)?.[1] ?? ""
+      : authorization;
+
+  return constantTimeEqual(supplied, expected)
+    ? "authorized"
+    : "unauthorized";
+}
+
+export function isBaselineDeviceJpeg(bytes: Uint8Array) {
+  if (
+    bytes.length < 4 ||
+    bytes[0] !== 0xff ||
+    bytes[1] !== 0xd8 ||
+    bytes[bytes.length - 2] !== 0xff ||
+    bytes[bytes.length - 1] !== 0xd9
+  ) {
+    return false;
+  }
+
+  const baselineSof = 0xc0;
+  const sofMarkers = new Set([
+    0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce,
+    0xcf,
+  ]);
+  let offset = 2;
+
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) return false;
+    while (bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.length) return false;
+
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+
+    if (offset + 2 > bytes.length) return false;
+    const segmentLength = (bytes[offset] << 8) | bytes[offset + 1];
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) {
+      return false;
+    }
+
+    if (sofMarkers.has(marker)) {
+      if (marker !== baselineSof || segmentLength < 8) return false;
+      if (bytes[offset + 2] !== 8) return false;
+      const height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+      const width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      return width === DEVICE_PHOTO_WIDTH && height === DEVICE_PHOTO_HEIGHT;
+    }
+
+    offset += segmentLength;
+  }
+
+  return false;
+}
+
+export async function readBoundedUpload(request: Request) {
+  const declaredLength = Number(request.headers.get("content-length"));
+  if (
+    Number.isFinite(declaredLength) &&
+    declaredLength > MAX_DEVICE_PHOTO_BYTES
+  ) {
+    return { tooLarge: true as const };
+  }
+
+  const reader = request.body?.getReader();
+  if (!reader) return { tooLarge: false as const, bytes: new Uint8Array() };
+
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_DEVICE_PHOTO_BYTES) {
+        await reader.cancel();
+        return { tooLarge: true as const };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { tooLarge: false as const, bytes };
+}
+
+export async function updateLatestIfNewer(
+  store: ReturnType<typeof devicePhotoStore>,
+  candidate: LatestDevicePhoto,
+) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const current = await store.getWithMetadata(DEVICE_LATEST_KEY, {
+      consistency: "strong",
+      type: "json",
+    });
+
+    if (current) {
+      const currentPhoto = current.data as Partial<LatestDevicePhoto>;
+      if (
+        typeof currentPhoto.id === "string" &&
+        currentPhoto.id >= candidate.id
+      ) {
+        return;
+      }
+
+      const result = await store.setJSON(DEVICE_LATEST_KEY, candidate, {
+        onlyIfMatch: current.etag,
+      });
+      if (result.modified) return;
+    } else {
+      const result = await store.setJSON(DEVICE_LATEST_KEY, candidate, {
+        onlyIfNew: true,
+      });
+      if (result.modified) return;
+    }
+  }
+
+  throw new Error("Could not update the latest device photo after retries.");
+}
+
+export function isDevicePhotoId(value: string) {
+  return /^\d{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value,
+  );
+}

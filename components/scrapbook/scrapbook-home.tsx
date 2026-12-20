@@ -17,6 +17,11 @@ import { Sidebar } from "@/components/scrapbook/sidebar";
 import { Stats } from "@/components/scrapbook/stats";
 import { Timeline } from "@/components/scrapbook/timeline";
 import { useScrapbook } from "@/components/scrapbook/scrapbook-provider";
+import {
+  requestDevicePhotoUploadSecret,
+  retryPendingDevicePhoto,
+  syncDevicePhoto,
+} from "@/lib/device-photo-client";
 import { isActiveMemory } from "@/lib/scrapbook-normalize";
 import type { Memory, NewMemory } from "@/lib/scrapbook-types";
 
@@ -63,6 +68,22 @@ export function ScrapbookHome() {
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const retry = () => {
+      void retryPendingDevicePhoto().catch((error) => {
+        console.error("Could not retry the pending pin photo:", error);
+      });
+    };
+    window.addEventListener("online", retry);
+    window.addEventListener("focus", retry);
+    retry();
+
+    return () => {
+      window.removeEventListener("online", retry);
+      window.removeEventListener("focus", retry);
+    };
+  }, []);
+
   const openAdd = () => {
     setEditingMemory(null);
     setAddOpen(true);
@@ -90,6 +111,15 @@ export function ScrapbookHome() {
 
   const handleSubmit = async (memory: NewMemory, id?: string) => {
     setEditingMemory(null);
+    let promptForUploadSecret = false;
+    if (!id && memory.media.kind === "image") {
+      try {
+        promptForUploadSecret = requestDevicePhotoUploadSecret();
+      } catch {
+        toast.warning("Could not access this browser’s pin upload settings.");
+      }
+    }
+
     const saved = id
       ? await updateMemory(id, memory)
       : await addMemory(memory);
@@ -97,6 +127,30 @@ export function ScrapbookHome() {
       toast.success(id ? "Memory updated" : "A new memory, saved");
     } else {
       toast.error("Saved on this browser only — could not sync to DB");
+    }
+
+    if (!id && memory.media.kind === "image") {
+      try {
+        const uploaded = await syncDevicePhoto(memory, promptForUploadSecret);
+        if (!uploaded) {
+          toast.warning("Saved to the scrapbook; the pin photo is queued.", {
+            description: "It will retry when you’re online or when you add a photo.",
+            action: {
+              label: "Retry",
+              onClick: () => {
+                void retryPendingDevicePhoto(true)
+                  .then((success) => {
+                    if (success) toast.success("Pin photo updated");
+                    else toast.warning("Pin photo is still queued.");
+                  })
+                  .catch(() => toast.warning("Pin photo is still queued."));
+              },
+            },
+          });
+        }
+      } catch {
+        toast.warning("Saved to the scrapbook, but the pin photo could not be prepared.");
+      }
     }
   };
 

@@ -34,3 +34,21 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 Connect the repo to Netlify. Build settings are in `netlify.toml` (`npm run build`, publish `.next`).
 
 Add `CLOUDINARY_URL` under **Site configuration → Environment variables** using the value from `.env.local`. The note board is stored as a private raw JSON asset in Cloudinary, so notes and memory titles/captions persist across browsers and deploys; albums remain in browser localStorage.
+
+## Pin photo API
+
+The pin endpoints use a Netlify Blobs store named `device`. Set two different,
+strong secrets in `.env.local` and in Netlify's environment variables:
+
+- `DEVICE_TOKEN` is sent by the pin as `Authorization: Bearer <token>` to
+  `GET /api/latest`.
+- `UPLOAD_SECRET` is entered in a browser the first time a photo is added. It
+  is kept in that browser's localStorage and sent only to the same-origin
+  `POST /api/photos` endpoint.
+
+The API keeps uploaded 128×160 baseline JPEGs in history so deleting the
+latest photo can fall back to the previous one. Only new still photos are
+copied to the pin; existing scrapbook media, videos, and edits are unchanged.
+Failed uploads are queued in the browser and retried when connectivity returns
+or when the user chooses Retry. The scrapbook itself has no sign-in, so this
+upload passphrase gates pin uploads but does not make the site private.
