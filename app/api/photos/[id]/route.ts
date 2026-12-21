@@ -9,6 +9,76 @@ import {
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
+export async function GET(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const authorization = checkDeviceAuthorization(request, "device");
+  if (authorization === "unconfigured") {
+    return new Response("Device access is not configured.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+  if (authorization === "unauthorized") {
+    return new Response("Unauthorized.", { status: 401, headers: NO_STORE });
+  }
+
+  const { id } = await params;
+  if (!isDevicePhotoId(id)) {
+    return new Response("Invalid photo id.", {
+      status: 400,
+      headers: NO_STORE,
+    });
+  }
+
+  try {
+    const store = devicePhotoStore();
+    const photoKey = `${DEVICE_PHOTO_PREFIX}${id}`;
+    const photo = (await store.get(photoKey, {
+      consistency: "strong",
+      type: "arrayBuffer",
+    })) as ArrayBuffer | null;
+
+    if (photo === null) {
+      return new Response("Photo not found.", {
+        status: 404,
+        headers: NO_STORE,
+      });
+    }
+
+    const etag = `"${id}"`;
+    const ifNoneMatch = request.headers.get("if-none-match");
+    const matchingTags = ifNoneMatch?.split(",").map((tag) => tag.trim()) ?? [];
+    if (
+      matchingTags.includes("*") ||
+      matchingTags.some((tag) => tag.replace(/^W\//, "") === etag)
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: { ...NO_STORE, ETag: etag },
+      });
+    }
+
+    return new Response(photo, {
+      status: 200,
+      headers: {
+        ...NO_STORE,
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(photo.byteLength),
+        ETag: etag,
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  } catch (error) {
+    console.error("Failed to read device photo:", error);
+    return new Response("Could not load the photo.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+}
+
 export async function DELETE(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
