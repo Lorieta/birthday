@@ -46,3 +46,6 @@ next-env.d.ts
 
 # ESP32 local secrets
 esp32/latest_photo/secrets.h
+
+# ESP32 tool installers (150MB+, never commit)
+esp32/*.exe
