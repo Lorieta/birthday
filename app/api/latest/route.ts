@@ -4,6 +4,7 @@ import {
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
   isDevicePhotoId,
+  readBounded,
 } from "@/lib/device-photo-server";
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -22,10 +23,12 @@ export async function GET(request: Request) {
 
   try {
     const store = devicePhotoStore();
-    const latestEntry = await store.get(DEVICE_LATEST_KEY, {
-      consistency: "strong",
-      type: "json",
-    });
+    const latestEntry = await readBounded(
+      store.get(DEVICE_LATEST_KEY, {
+        consistency: "strong",
+        type: "json",
+      }),
+    );
     const latest = latestEntry as { id?: unknown } | null;
     if (typeof latest?.id !== "string" || !isDevicePhotoId(latest.id)) {
       return new Response("No photo available.", {
@@ -47,10 +50,12 @@ export async function GET(request: Request) {
       });
     }
 
-    const photo = (await store.get(`${DEVICE_PHOTO_PREFIX}${latest.id}`, {
-      consistency: "strong",
-      type: "arrayBuffer",
-    })) as ArrayBuffer | null;
+    const photo = (await readBounded(
+      store.get(`${DEVICE_PHOTO_PREFIX}${latest.id}`, {
+        consistency: "strong",
+        type: "arrayBuffer",
+      }),
+    )) as ArrayBuffer | null;
     if (photo === null) {
       return new Response("No photo available.", {
         status: 404,

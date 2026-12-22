@@ -2,6 +2,7 @@ import {
   checkDeviceAuthorization,
   DEVICE_LATEST_KEY,
   devicePhotoStore,
+  readBounded,
 } from "@/lib/device-photo-server";
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -23,10 +24,12 @@ export async function GET(request: Request) {
 
   try {
     const store = devicePhotoStore();
-    const latestEntry = await store.get(DEVICE_LATEST_KEY, {
-      consistency: "strong",
-      type: "json",
-    });
+    const latestEntry = await readBounded(
+      store.get(DEVICE_LATEST_KEY, {
+        consistency: "strong",
+        type: "json",
+      }),
+    );
     const latest = latestEntry as { id?: unknown; createdAt?: unknown } | null;
     return Response.json(
       {

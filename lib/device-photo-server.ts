@@ -50,8 +50,8 @@ interface Storage {
   list: (opts?: { prefix?: string }) => Promise<{ blobs: BlobEntry[] }>;
 }
 
-// In-memory fallback store for local development when Netlify Blobs
-// is not configured (no NETLIFY_BLOBS_SITE_ID / token available).
+// In-memory fallback is only for local development; production needs durable
+// Netlify Blobs storage across serverless invocations.
 function createLocalStore(): Storage {
   const store = new Map<string, StoredEntry>();
   let etagCounter = 0;
@@ -131,7 +131,8 @@ export const devicePhotoStore = (): Storage => {
     const blobStore = getStore({ name: "device", consistency: "strong" });
     netlifyStore = blobStore as unknown as Storage;
     return netlifyStore;
-  } catch {
+  } catch (error) {
+    if (process.env.NODE_ENV === "production") throw error;
     localStore = createLocalStore();
     return localStore;
   }
@@ -252,15 +253,41 @@ export async function readBoundedUpload(request: Request) {
   return { tooLarge: false as const, bytes };
 }
 
+// A strong-consistency read of a key that does not exist stalls for ~30s on
+// the Netlify edge (the SDK retries 5×5s on the resulting 5xx) before the
+// function times out, so every read of a possibly-missing key goes through
+// this guard. On timeout the read resolves to `null`, which callers already
+// handle; correctness comes from the conditional writes, not the read.
+const READ_TIMEOUT_MS = 5_000;
+
+export async function readBounded<T>(
+  read: Promise<T | null>,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), READ_TIMEOUT_MS);
+  });
+  // The abandoned request keeps retrying in the background; swallow its
+  // eventual rejection so it never surfaces as an unhandled rejection.
+  read.catch(() => undefined);
+  try {
+    return await Promise.race([read, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function updateLatestIfNewer(
   store: Storage,
   candidate: LatestDevicePhoto,
 ) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const current = await store.getWithMetadata(DEVICE_LATEST_KEY, {
-      consistency: "strong",
-      type: "json",
-    });
+    const current = await readBounded(
+      store.getWithMetadata(DEVICE_LATEST_KEY, {
+        consistency: "strong",
+        type: "json",
+      }),
+    );
 
     if (current) {
       const currentPhoto = current.data as Partial<LatestDevicePhoto>;

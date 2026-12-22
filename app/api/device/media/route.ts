@@ -1,5 +1,10 @@
 import { v2 as cloudinary } from "cloudinary";
 import { getCloudinaryConfig } from "@/lib/cloudinary-server";
+import {
+  DEVICE_PHOTO_PREFIX,
+  devicePhotoStore,
+  isDevicePhotoId,
+} from "@/lib/device-photo-server";
 import { fetchVideoDuration } from "@/lib/video-duration";
 
 const NO_STORE = { "Cache-Control": "private, no-store" };
@@ -55,16 +60,61 @@ async function listResources(resourceType: "image" | "video") {
   return resources;
 }
 
-function titleFromResource(r: CloudinaryResource, type: "photo" | "video") {
+function titleFromCreatedAt(iso: string | undefined, type: "photo" | "video") {
   const label = type === "video" ? "Video" : "Photo";
-  if (r.created_at) {
-    const d = new Date(r.created_at);
+  if (iso) {
+    const d = new Date(iso);
     if (!Number.isNaN(d.getTime())) {
       const pad = (n: number) => String(n).padStart(2, "0");
       return `${label} ${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
   }
   return label;
+}
+
+function titleFromResource(r: CloudinaryResource, type: "photo" | "video") {
+  return titleFromCreatedAt(r.created_at, type);
+}
+
+// Photos that only exist in the Netlify Blobs device store (not yet copied to
+// Cloudinary) are listed too, so the pin can show them. Any device-store photo
+// whose id matches a Cloudinary public_id (the `scrapbook/` prefix is stripped
+// for comparison) is skipped so the same photo isn't listed twice.
+async function listDevicePhotos(
+  cloudinaryPhotoIds: Set<string> = new Set(),
+): Promise<DeviceMediaItem[]> {
+  try {
+    const store = devicePhotoStore();
+    const { blobs } = await store.list({ prefix: DEVICE_PHOTO_PREFIX });
+
+    return blobs
+      .map((blob) => ({
+        id: blob.key.slice(DEVICE_PHOTO_PREFIX.length),
+        metadata: blob.metadata ?? {},
+      }))
+      .filter(
+        ({ id, metadata }) =>
+          isDevicePhotoId(id) &&
+          // Skip device-store photos already published to Cloudinary.
+          !cloudinaryPhotoIds.has(id) &&
+          typeof metadata.cloudinaryPublicId !== "string",
+      )
+      .map(({ id, metadata }) => ({
+        id,
+        type: "photo" as const,
+        title: titleFromCreatedAt(
+          typeof metadata.createdAt === "string"
+            ? metadata.createdAt
+            : new Date(Number(id.slice(0, 13))).toISOString(),
+          "photo",
+        ),
+      }));
+  } catch (error) {
+    // The device store is optional here: Cloudinary media still works without
+    // it, so a store outage must not break the whole media list.
+    console.error("Failed to list device-store photos:", error);
+    return [];
+  }
 }
 
 // The Admin API list response omits duration, so read it from the video
@@ -92,9 +142,13 @@ export async function GET(request: Request) {
   });
 
   try {
-    const [images, videos] = await Promise.all([
-      listResources("image"),
+    const images = await listResources("image");
+    const cloudinaryPhotoIds = new Set(
+      images.map((r) => r.public_id.replace(/^scrapbook\//, "")),
+    );
+    const [videos, devicePhotos] = await Promise.all([
       listResources("video"),
+      listDevicePhotos(cloudinaryPhotoIds),
     ]);
 
     const videoDurations = await Promise.all(
@@ -113,6 +167,7 @@ export async function GET(request: Request) {
         title: titleFromResource(r, "video"),
         duration: videoDurations[i],
       })),
+      ...devicePhotos,
     ].sort((a, b) => a.title.localeCompare(b.title));
 
     return new Response(JSON.stringify({ items }), {

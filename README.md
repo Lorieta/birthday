@@ -38,13 +38,21 @@ Add `CLOUDINARY_URL` under **Site configuration → Environment variables** usin
 ## Pin photo API
 
 The pin endpoints use a Netlify Blobs store named `device`. Set two different,
-strong secrets in `.env.local` and in Netlify's environment variables:
+strong secrets in `.env.local` and in Netlify's environment variables. Also
+configure `CLOUDINARY_URL` in Netlify so scrapbook media uploads work there.
+Set these variables for the production deploy context (and any other context
+where people will upload photos), then redeploy:
 
 - `DEVICE_TOKEN` is sent by the pin as `Authorization: Bearer <token>` to
   `GET /api/latest`.
 - `UPLOAD_SECRET` is entered in a browser the first time a photo is added. It
   is kept in that browser's localStorage and sent only to the same-origin
   `POST /api/photos` endpoint.
+
+When a user adds a new still-photo memory, the scrapbook creates a 128×160
+JPEG and sends it to that endpoint. Netlify Blobs persists it across function
+invocations and deploys; Netlify supplies the store context at runtime. The
+ESP32 then retrieves it from `/api/latest` on its next poll.
 
 The API keeps uploaded 128×160 baseline JPEGs in history so deleting the
 latest photo can fall back to the previous one. Only new still photos are

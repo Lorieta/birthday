@@ -4,6 +4,7 @@ import {
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
   isDevicePhotoId,
+  readBounded,
   type LatestDevicePhoto,
 } from "@/lib/device-photo-server";
 
@@ -35,10 +36,12 @@ export async function GET(
   try {
     const store = devicePhotoStore();
     const photoKey = `${DEVICE_PHOTO_PREFIX}${id}`;
-    const photo = (await store.get(photoKey, {
-      consistency: "strong",
-      type: "arrayBuffer",
-    })) as ArrayBuffer | null;
+    const photo = (await readBounded(
+      store.get(photoKey, {
+        consistency: "strong",
+        type: "arrayBuffer",
+      }),
+    )) as ArrayBuffer | null;
 
     if (photo === null) {
       return new Response("Photo not found.", {
@@ -108,7 +111,9 @@ export async function DELETE(
   try {
     const store = devicePhotoStore();
     const photoKey = `${DEVICE_PHOTO_PREFIX}${id}`;
-    const photo = await store.getMetadata(photoKey, { consistency: "strong" });
+    const photo = await readBounded(
+      store.getMetadata(photoKey, { consistency: "strong" }),
+    );
     if (!photo) {
       return Response.json(
         { error: "Photo not found." },
@@ -117,10 +122,12 @@ export async function DELETE(
     }
 
     await store.delete(photoKey);
-    const latest = await store.getWithMetadata(DEVICE_LATEST_KEY, {
-      consistency: "strong",
-      type: "json",
-    });
+    const latest = await readBounded(
+      store.getWithMetadata(DEVICE_LATEST_KEY, {
+        consistency: "strong",
+        type: "json",
+      }),
+    );
     const latestPhoto = latest?.data as Partial<LatestDevicePhoto> | undefined;
 
     if (latestPhoto?.id === id && latest?.etag) {

@@ -1,4 +1,10 @@
 import { getCloudinaryConfig } from "@/lib/cloudinary-server";
+import {
+  DEVICE_PHOTO_PREFIX,
+  devicePhotoStore,
+  isDevicePhotoId,
+  readBounded,
+} from "@/lib/device-photo-server";
 
 const NO_STORE = { "Cache-Control": "private, no-store" };
 
@@ -16,6 +22,43 @@ export async function GET(request: Request) {
       status: 400,
       headers: NO_STORE,
     });
+  }
+
+  // Photos that live in the device store are already baseline 128×160 JPEGs,
+  // so serve them directly instead of proxying Cloudinary.
+  if (isDevicePhotoId(publicId)) {
+    try {
+      const store = devicePhotoStore();
+      const photo = (await readBounded(
+        store.get(`${DEVICE_PHOTO_PREFIX}${publicId}`, {
+          consistency: "strong",
+          type: "arrayBuffer",
+        }),
+      )) as ArrayBuffer | null;
+
+      if (photo === null) {
+        return new Response("Photo not found.", {
+          status: 404,
+          headers: NO_STORE,
+        });
+      }
+
+      return new Response(photo, {
+        status: 200,
+        headers: {
+          ...NO_STORE,
+          "Content-Type": "image/jpeg",
+          "Content-Length": String(photo.byteLength),
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch (error) {
+      console.error("Failed to read device-store photo:", error);
+      return new Response("Could not fetch photo.", {
+        status: 503,
+        headers: NO_STORE,
+      });
+    }
   }
 
   const cfg = getCloudinaryConfig();
