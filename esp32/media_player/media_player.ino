@@ -2,6 +2,8 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
+#include <WebServer.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
@@ -21,6 +23,11 @@
 #define VIDEO_FPS       5
 #define FRAME_DELAY_MS  (1000 / VIDEO_FPS)
 
+// NVS namespace + keys for persisted WiFi credentials
+#define NVS_NAMESPACE "wifi"
+#define NVS_KEY_SSID  "ssid"
+#define NVS_KEY_PASS  "pass"
+
 Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 
 struct MediaItem {
@@ -35,6 +42,13 @@ int mediaCount = 0;
 int currentIndex = 0;
 
 uint8_t frameBuffer[MAX_FRAME_BYTES];
+
+Preferences prefs;
+WebServer server(80);
+
+// Resolved WiFi credentials (NVS takes precedence over secrets.h)
+String effectiveSsid;
+String effectivePass;
 
 // ---------- TFT helpers ----------
 
@@ -80,6 +94,59 @@ String urlencode(const String &str) {
     }
   }
   return encoded;
+}
+
+// ---------- Persisted WiFi credentials ----------
+
+bool loadWifiCredentials() {
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    Serial.println("Failed to open NVS namespace");
+    return false;
+  }
+  String ssid = prefs.getString(NVS_KEY_SSID, "");
+  String pass = prefs.getString(NVS_KEY_PASS, "");
+  prefs.end();
+
+  if (ssid.length() > 0) {
+    effectiveSsid = ssid;
+    effectivePass = pass;
+    Serial.printf("Loaded WiFi creds from NVS: ssid=%s\n", ssid.c_str());
+    return true;
+  }
+
+  effectiveSsid = WIFI_SSID;
+  effectivePass = WIFI_PASS;
+  Serial.println("No NVS creds; using secrets.h fallback");
+  return false;
+}
+
+bool saveWifiCredentials(const String &ssid, const String &pass) {
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    Serial.println("Failed to open NVS for write");
+    return false;
+  }
+  prefs.putString(NVS_KEY_SSID, ssid);
+  prefs.putString(NVS_KEY_PASS, pass);
+  prefs.end();
+  effectiveSsid = ssid;
+  effectivePass = pass;
+  Serial.printf("Saved WiFi creds to NVS: ssid=%s\n", ssid.c_str());
+  return true;
+}
+
+// ---------- WiFi scan ----------
+
+String scanNetworksJson() {
+  int n = WiFi.scanNetworks();
+  String json = "{\"networks\":[";
+  for (int i = 0; i < n; i++) {
+    if (i > 0) json += ",";
+    String ssid = WiFi.SSID(i);
+    int32_t rssi = WiFi.RSSI(i);
+    json += "{\"ssid\":\"" + ssid + "\",\"rssi\":" + String(rssi) + "}";
+  }
+  json += "]}";
+  return json;
 }
 
 // ---------- HTTP helpers (plain client for http://, TLS for https://) ----------
@@ -224,6 +291,50 @@ bool fetchJson(const String &url, String &out) {
   return out.length() > 0;
 }
 
+// ---------- Web server handlers ----------
+
+void handleWifiScan() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "application/json", scanNetworksJson());
+}
+
+void handleWifiConfig() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() != HTTP_POST) {
+    server.send(405, "text/plain", "Method not allowed");
+    return;
+  }
+  String body = server.arg("plain");
+  Serial.printf("wifi-config body: %s\n", body.c_str());
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    server.send(400, "application/json",
+                "{\"error\":\"invalid JSON\"}");
+    return;
+  }
+
+  const char *ssid = doc["ssid"] | nullptr;
+  const char *pass = doc["pass"] | nullptr;
+  if (!ssid || strlen(ssid) == 0) {
+    server.send(400, "application/json",
+                "{\"error\":\"ssid required\"}");
+    return;
+  }
+
+  if (saveWifiCredentials(ssid, pass ? pass : "")) {
+    server.send(200, "application/json",
+                "{\"ok\":true,\"message\":\"Saved. Rebooting...\"}");
+    // Give the client time to receive the response before rebooting.
+    delay(800);
+    ESP.restart();
+  } else {
+    server.send(500, "application/json",
+                "{\"error\":\"failed to save\"}");
+  }
+}
+
 // ---------- Media list ----------
 
 bool loadMediaList() {
@@ -351,16 +462,43 @@ void setup() {
   delay(1000);
   tft.fillScreen(ST77XX_BLACK);
 
-  showStatus("Connecting WiFi...", WIFI_SSID);
+  // Load WiFi credentials (NVS first, secrets.h fallback)
+  loadWifiCredentials();
+
+  showStatus("Connecting WiFi...", effectiveSsid);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) {
+  WiFi.begin(effectiveSsid.c_str(), effectivePass.c_str());
+  int retries = 0;
+  while (WiFi.status() != WL_CONNECTED && retries < 40) {
     delay(500);
     Serial.print(".");
+    retries++;
   }
   Serial.println();
-  Serial.print("WiFi connected: ");
-  Serial.println(WiFi.localIP());
+
+  if (WiFi.status() != WL_CONNECTED) {
+    showStatus("WiFi failed", "Use /wifi-config to change", ST77XX_RED);
+    Serial.println("WiFi connection failed; starting config web server only");
+  } else {
+    Serial.print("WiFi connected: ");
+    Serial.println(WiFi.localIP());
+  }
+
+  // Start the local config web server so a phone on the same network can
+  // change WiFi credentials via http://<esp-ip>/wifi-scan and /wifi-config
+  server.on("/wifi-scan", HTTP_GET, handleWifiScan);
+  server.on("/wifi-config", HTTP_POST, handleWifiConfig);
+  server.begin();
+  Serial.printf("Config web server started on http://%s/\n",
+                WiFi.localIP().toString().c_str());
+
+  if (WiFi.status() != WL_CONNECTED) {
+    // Can't reach media server; wait for user to reconfigure WiFi.
+    while (true) {
+      server.handleClient();
+      delay(10);
+    }
+  }
 
   if (!loadMediaList()) {
     showStatus("No media", "Upload photos to Cloudinary first", ST77XX_RED);
@@ -375,6 +513,8 @@ void setup() {
 }
 
 void loop() {
+  server.handleClient();
+
   if (mediaCount == 0) {
     delay(5000);
     return;
