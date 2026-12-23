@@ -64,8 +64,6 @@ bool tftOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
   return true;
 }
 
-// ---------- URL encode ----------
-
 String urlencode(const String &str) {
   String encoded = "";
   char c;
@@ -344,6 +342,14 @@ void setup() {
   tft.setRotation(0);
   tft.fillScreen(ST77XX_BLACK);
   TJpgDec.setCallback(tftOutput);
+
+  // TFT self-test: draw a color bar to confirm the screen is working
+  tft.fillRect(0, 0, 32, tft.height(), ST77XX_RED);
+  tft.fillRect(32, 0, 32, tft.height(), ST77XX_GREEN);
+  tft.fillRect(64, 0, 32, tft.height(), ST77XX_BLUE);
+  tft.fillRect(96, 0, 32, tft.height(), ST77XX_WHITE);
+  delay(1000);
+  tft.fillScreen(ST77XX_BLACK);
 
   showStatus("Connecting WiFi...", WIFI_SSID);
   WiFi.mode(WIFI_STA);

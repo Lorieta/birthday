@@ -41,9 +41,11 @@ export async function GET(request: Request) {
     .map(encodeURIComponent)
     .join("/");
 
-  // Extract a frame at `time` seconds, resize to 128x160, output as JPEG.
-  // so_ = start offset (seek to time), w/h/c_fill for crop+resize
-  const transform = `so_${time.toFixed(2)},w_128,h_160,c_fill,f_jpg,q_auto:best`;
+  // Extract a frame at `time` seconds, resize to 128x160, output as baseline JPEG.
+  // so_ = start offset (seek to time), w/h/c_fill for crop+resize.
+  // fl_progressive:false is required because TJpgDec on the ESP32 only supports
+  // baseline sequential JPEG, not progressive JPEG.
+  const transform = `so_${time.toFixed(2)},w_128,h_160,c_fill,f_jpg,fl_progressive:false,q_auto:best`;
   const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/video/upload/${transform}/${encodedId}.jpg`;
 
   try {

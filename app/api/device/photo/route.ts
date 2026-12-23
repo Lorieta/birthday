@@ -69,12 +69,15 @@ export async function GET(request: Request) {
     });
   }
 
-  // Build a Cloudinary URL that resizes to 128x160 and converts to JPEG
+  // Build a Cloudinary URL that resizes to 128x160 and converts to baseline JPEG
+  // (fl_progressive:false is required because TJpgDec on the ESP32 only supports
+  // baseline sequential JPEG, not progressive JPEG).
   const encodedId = publicId
     .split("/")
     .map(encodeURIComponent)
     .join("/");
-  const transform = "w_128,h_160,c_fill,f_jpg,q_auto:best";
+  const transform =
+    "w_128,h_160,c_fill,f_jpg,fl_progressive:false,q_auto:best";
   const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/image/upload/${transform}/${encodedId}.jpg`;
 
   try {
