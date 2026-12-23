@@ -1,4 +1,5 @@
 import { getCloudinaryConfig } from "@/lib/cloudinary-server";
+import sharp from "sharp";
 
 const NO_STORE = { "Cache-Control": "private, no-store" };
 
@@ -41,11 +42,11 @@ export async function GET(request: Request) {
     .map(encodeURIComponent)
     .join("/");
 
-  // Extract a frame at `time` seconds, resize to 128x160, output as baseline JPEG.
+  // Extract a frame at `time` seconds, resize to 128x160, output as JPEG.
   // so_ = start offset (seek to time), w/h/c_fill for crop+resize.
-  // fl_progressive:false is required because TJpgDec on the ESP32 only supports
-  // baseline sequential JPEG, not progressive JPEG.
-  const transform = `so_${time.toFixed(2)},w_128,h_160,c_fill,f_jpg,fl_progressive:false,q_auto:best`;
+  // The response is re-encoded as baseline JPEG on the server because
+  // TJpgDec on the ESP32 only supports baseline sequential JPEG.
+  const transform = `so_${time.toFixed(2)},w_128,h_160,c_fill,f_jpg,q_auto:best`;
   const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/video/upload/${transform}/${encodedId}.jpg`;
 
   try {
@@ -63,12 +64,19 @@ export async function GET(request: Request) {
     }
 
     const body = await upstream.arrayBuffer();
-    return new Response(body, {
+
+    // Re-encode as baseline JPEG: Cloudinary may deliver progressive JPEG,
+    // but TJpgDec on the ESP32 only supports baseline sequential JPEG.
+    const baseline = await sharp(body)
+      .jpeg({ progressive: false })
+      .toBuffer();
+
+    return new Response(baseline, {
       status: 200,
       headers: {
         ...NO_STORE,
         "Content-Type": "image/jpeg",
-        "Content-Length": String(body.byteLength),
+        "Content-Length": String(baseline.length),
         "X-Content-Type-Options": "nosniff",
       },
     });
