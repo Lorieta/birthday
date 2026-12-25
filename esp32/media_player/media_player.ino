@@ -23,6 +23,11 @@
 #define VIDEO_FPS       5
 #define FRAME_DELAY_MS  (1000 / VIDEO_FPS)
 
+// Access point (hotspot) credentials — phone connects here first when no
+// working WiFi is configured.
+#define AP_SSID  "ESP32-Setup"
+#define AP_PASS  "birthday123"
+
 // NVS namespace + keys for persisted WiFi credentials
 #define NVS_NAMESPACE "wifi"
 #define NVS_KEY_SSID  "ssid"
@@ -40,6 +45,7 @@ struct MediaItem {
 MediaItem mediaList[MAX_MEDIA_ITEMS];
 int mediaCount = 0;
 int currentIndex = 0;
+int urlIndex = 0;  // 0 = primary (Netlify), 1 = fallback (local)
 
 uint8_t frameBuffer[MAX_FRAME_BYTES];
 
@@ -49,6 +55,13 @@ WebServer server(80);
 // Resolved WiFi credentials (NVS takes precedence over secrets.h)
 String effectiveSsid;
 String effectivePass;
+
+// System state
+enum class SystemMode { SETUP_AP, MEDIA_STA };
+SystemMode sysMode = SystemMode::SETUP_AP;
+
+bool pendingStaConnect = false;   // set by /wifi-config handler
+bool staConnected = false;        // true once STA is up
 
 // ---------- TFT helpers ----------
 
@@ -136,12 +149,40 @@ bool saveWifiCredentials(const String &ssid, const String &pass) {
 
 // ---------- WiFi scan ----------
 
+String jsonEscape(String s) {
+  String out = "";
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if ((uint8_t)c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += c;
+        }
+        break;
+    }
+  }
+  return out;
+}
+
 String scanNetworksJson() {
   int n = WiFi.scanNetworks();
   String json = "{\"networks\":[";
   for (int i = 0; i < n; i++) {
     if (i > 0) json += ",";
-    String ssid = WiFi.SSID(i);
+    String ssidRaw = WiFi.SSID(i);
+    ssidRaw.trim();
+    String ssid = jsonEscape(ssidRaw);
     int32_t rssi = WiFi.RSSI(i);
     json += "{\"ssid\":\"" + ssid + "\",\"rssi\":" + String(rssi) + "}";
   }
@@ -149,12 +190,50 @@ String scanNetworksJson() {
   return json;
 }
 
+// ---------- STA connection helper ----------
+
+// Attempts to connect to the given SSID/password in STA mode.
+// Returns true once connected (or false after maxRetries).
+bool tryConnectSta(const String &ssid, const String &pass, int maxRetries) {
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.printf("Connecting to STA ssid=%s ...\n", ssid.c_str());
+  for (int i = 0; i < maxRetries; i++) {
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println("STA connected");
+      staConnected = true;
+      Serial.printf("STA IP: %s\n", WiFi.localIP().toString().c_str());
+      return true;
+    }
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.println("STA connect failed");
+  staConnected = false;
+  return false;
+}
+
+// ---------- AP mode (hotspot) ----------
+
+void startApMode() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  sysMode = SystemMode::SETUP_AP;
+  Serial.printf("AP mode started: SSID=%s IP=%s\n", AP_SSID,
+                WiFi.softAPIP().toString().c_str());
+  showStatus("WiFi Setup", "Connect phone to: " + String(AP_SSID), ST77XX_YELLOW);
+  delay(2000);
+  showStatus("WiFi Setup", "Open: " + WiFi.softAPIP().toString() + "/wifi-config",
+             ST77XX_YELLOW);
+}
+
 // ---------- HTTP helpers (plain client for http://, TLS for https://) ----------
 
-// Reuse a single plain client across requests to avoid socket exhaustion.
 static WiFiClient sharedClient;
 
-// In-memory stream sink so HTTPClient can decode chunked responses.
 class BufferStream : public Stream {
  public:
   BufferStream(uint8_t *b, size_t cap) : buf(b), cap(cap), pos(0) {}
@@ -189,15 +268,15 @@ bool fetchToBuffer(const String &url, uint8_t *buf, size_t bufSize,
   WiFiClientSecure secureClient;
   HTTPClient http;
   http.setTimeout(15000);
-  http.setReuse(false); // server closes idle conns after 5s; avoid stale reuse
+  http.setReuse(false);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   bool begun;
   if (url.startsWith("https://")) {
-    secureClient.setInsecure(); // replace with setCACert for production
+    secureClient.setInsecure();
     begun = http.begin(secureClient, url);
   } else {
-    sharedClient.stop(); // force a fresh TCP connection each request
+    sharedClient.stop();
     begun = http.begin(sharedClient, url);
   }
   if (!begun) {
@@ -212,8 +291,6 @@ bool fetchToBuffer(const String &url, uint8_t *buf, size_t bufSize,
                   http.errorToString(code).c_str());
     http.end();
     sharedClient.stop();
-    // One retry after a brief pause (transient refusals / stale sockets).
-    // Only meaningful for plain http — the TLS client is fresh per call.
     if (!url.startsWith("https://")) {
       delay(300);
       sharedClient.stop();
@@ -240,7 +317,6 @@ bool fetchToBuffer(const String &url, uint8_t *buf, size_t bufSize,
     return false;
   }
 
-  // writeToStream handles content-length, chunked and close-delimited bodies
   BufferStream sink(buf, bufSize);
   int written = http.writeToStream(&sink);
   http.end();
@@ -293,6 +369,225 @@ bool fetchJson(const String &url, String &out) {
 
 // ---------- Web server handlers ----------
 
+void handleRoot() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/html", R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32 WiFi Setup</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; padding: 16px; min-height: 100vh; }
+  h1 { font-size: 20px; margin: 0 0 16px 0; font-weight: 600; }
+  .card { background: #1e293b; border-radius: 10px; padding: 20px; margin-bottom: 16px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+  .card p { font-size: 13px; opacity: 0.7; margin-bottom: 8px; }
+  .card p:last-child { margin-bottom: 0; }
+  .ip-badge { display: inline-block; background: #334155; padding: 4px 10px; border-radius: 4px; font-family: monospace; font-size: 14px; margin-top: 6px; }
+  button { width: 100%; padding: 14px; background: #3b82f6; color: #fff; border: none; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 12px; }
+  button:disabled { background: #64748b; cursor: not-allowed; opacity: 0.7; }
+  button.secondary { background: #475569; margin-top: 8px; }
+  .input-group { margin-bottom: 14px; }
+  .input-group label { display: block; font-size: 13px; opacity: 0.8; margin-bottom: 6px; font-weight: 500; }
+  .input-group input { width: 100%; padding: 12px; background: #0f172a; border: 1px solid #475569; border-radius: 6px; color: #e2e8f0; font-size: 16px; box-sizing: border-box; }
+  .network-list { margin-top: 12px; }
+  .network { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #334155; border: 1px solid #475569; border-radius: 8px; margin-bottom: 8px; cursor: pointer; transition: all 0.2s; }
+  .network:hover { border-color: #64748b; }
+  .network.selected { border-color: #3b82f6; background: #1e40af; }
+  .network-info { flex: 1; }
+  .network-ssid { font-size: 15px; font-weight: 500; display: block; }
+  .network-rssi { font-size: 11px; opacity: 0.6; margin-top: 2px; }
+  .network-bar { width: 60px; display: flex; gap: 2px; }
+  .bar { width: 6px; height: 8px; background: #475569; border-radius: 2px; }
+  .bar.filled { background: #22d3ee; }
+  .msg { margin-top: 16px; padding: 14px; border-radius: 8px; font-size: 14px; font-weight: 500; display: none; }
+  .msg.success { background: #166534; color: #fff; border: 1px solid #16a34a; }
+  .msg.error { background: #7f1d1d; color: #fff; border: 1px solid #dc2626; }
+  .spinner { display: none; width: 16px; height: 16px; border: 2px solid #475569; border-top: 2px solid #3b82f6; border-radius: 50%; animation: spin 1s linear infinite; margin: 0 auto 8px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <h1>ESP32 WiFi Setup</h1>
+
+  <div class="card">
+    <p>Device IP</p>
+    <span class="ip-badge">192.168.4.1</span>
+  </div>
+
+  <div class="card">
+    <button id="scanBtn" type="button" onclick="scanNetworks()">&#8635; Scan for Networks</button>
+    <div id="scanStatus" style="font-size:13px; opacity:0.7; margin-top:8px;"></div>
+    <div class="network-list" id="networkList"></div>
+  </div>
+
+  <form id="wifiForm" class="card">
+    <div class="input-group">
+      <label for="ssid">Network Name (SSID)</label>
+      <input type="text" id="ssid" name="ssid" placeholder="Select or type SSID" autocomplete="off">
+    </div>
+    <div class="input-group">
+      <label for="pass">Password</label>
+      <input type="password" id="pass" name="pass" placeholder="WiFi password" autocomplete="off">
+    </div>
+    <button type="submit">Save &amp; Reboot Device</button>
+    <button type="button" class="secondary" onclick="location.reload()">Cancel</button>
+  </form>
+
+  <div id="msg" class="msg"></div>
+
+  <div id="debugInfo" style="margin-top:12px; font-size:11px; opacity:0.5; font-family: monospace;"></div>
+
+<script>
+const scanBtn = document.getElementById('scanBtn');
+const scanStatus = document.getElementById('scanStatus');
+const networkList = document.getElementById('networkList');
+const ssidInput = document.getElementById('ssid');
+const wifiForm = document.getElementById('wifiForm');
+const msg = document.getElementById('msg');
+
+let selectedSsid = '';
+let networks = [];
+
+async function scanNetworks() {
+  scanBtn.disabled = true;
+  scanBtn.textContent = 'Scanning\u2026';
+  scanStatus.textContent = '';
+  networkList.innerHTML = '';
+  msg.style.display = 'none';
+  try {
+    const res = await fetch('/wifi-scan', { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error('Scan failed: ' + res.status);
+    const data = await res.json();
+    networks = data.networks || [];
+    renderNetworks(networks);
+    scanStatus.textContent = networks.length + ' network' + (networks.length !== 1 ? 's found' : ' found');
+  } catch (e) {
+    scanStatus.textContent = 'Scan failed: ' + e.message;
+    showMessage(e.message, 'error');
+  } finally {
+    scanBtn.disabled = false;
+    scanBtn.textContent = '\u21bb Scan Again';
+  }
+}
+
+function renderNetworks(list) {
+  networkList.innerHTML = '';
+  if (list.length === 0) {
+    networkList.innerHTML = '<div style="padding:12px; font-size:14px; opacity:0.6;">No networks found.</div>';
+    return;
+  }
+  list.forEach(net => {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'network' + (net.ssid === selectedSsid ? ' selected' : '');
+    el.innerHTML = '<div class="network-info"><span class="network-ssid">' + escapeHtml(net.ssid) + '</span><span class="network-rssi">' + net.rssi + ' dBm</span></div><div class="network-bar">' + bars(net.rssi).map(() => '<div class="bar filled"></div>').join('') + '</div>';
+    el.onclick = function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectNetwork(net.ssid, el);
+    };
+    el.ontouchend = function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectNetwork(net.ssid, el);
+    };
+    networkList.appendChild(el);
+  });
+}
+
+function selectNetwork(ssid, el) {
+  console.log('Selected network:', ssid);
+  selectedSsid = ssid;
+  // Persist in localStorage as backup
+  try { localStorage.setItem('esp32_ssid', ssid); } catch(e) {}
+  if (ssidInput) {
+    ssidInput.value = ssid;
+    ssidInput.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  document.querySelectorAll('.network').forEach(n => n.classList.remove('selected'));
+  el.classList.add('selected');
+  showMessage('Selected: ' + escapeHtml(ssid));
+  // Update debug info
+  const debug = document.getElementById('debugInfo');
+  if (debug) debug.textContent = 'Will send SSID: ' + escapeHtml(ssid);
+}
+
+function bars(rssi) {
+  if (rssi >= -50) return [1,2,3,4];
+  if (rssi >= -60) return [1,2,3];
+  if (rssi >= -70) return [1,2];
+  if (rssi >= -80) return [1];
+  return [1];
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function showMessage(text, type) {
+  msg.textContent = text;
+  msg.className = 'msg ' + type;
+  msg.style.display = 'block';
+  setTimeout(() => { msg.style.display = 'none'; }, 5000);
+}
+
+wifiForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const typedSsid = ssidInput.value.trim();
+  const ssid = typedSsid || selectedSsid;
+  const pass = document.getElementById('pass').value;
+  console.log('Submit - typed:', JSON.stringify(typedSsid), 'selected:', JSON.stringify(selectedSsid), 'final:', JSON.stringify(ssid));
+  if (!ssid) {
+    // Last resort: check localStorage
+    try { const ls = localStorage.getItem('esp32_ssid'); if (ls) { console.log('Falling back to localStorage:', ls); ssidInput.value = ls; } } catch(e) {}
+    showMessage('Please select or enter a network name.', 'error'); return;
+  }
+  const btn = wifiForm.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  btn.textContent = 'Saving\u2026';
+  msg.style.display = 'none';
+  try {
+    const res = await fetch('/wifi-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: 'ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass)
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showMessage(data.message || 'Saved. Rebooting...', 'success');
+      btn.textContent = 'Saved\u2026';
+    } else {
+      showMessage(data.error || 'Save failed (' + res.status + ')', 'error');
+      btn.disabled = false;
+      btn.textContent = 'Save & Reboot Device';
+    }
+  } catch (e) {
+    showMessage('Could not reach device: ' + e.message, 'error');
+    btn.disabled = false;
+    btn.textContent = 'Save & Reboot Device';
+  }
+});
+
+// Auto-scan on load
+// Restore selected SSID from localStorage as backup
+try {
+  const lsSsid = localStorage.getItem('esp32_ssid');
+  if (lsSsid && ssidInput) {
+    selectedSsid = lsSsid;
+    ssidInput.value = lsSsid;
+    document.getElementById('debugInfo').textContent = 'Will send SSID: ' + escapeHtml(lsSsid);
+  }
+} catch(e) {}
+scanNetworks();
+</script>
+</body>
+</html>
+)rawliteral");
+}
+
 void handleWifiScan() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", scanNetworksJson());
@@ -304,48 +599,52 @@ void handleWifiConfig() {
     server.send(405, "text/plain", "Method not allowed");
     return;
   }
-  String body = server.arg("plain");
-  Serial.printf("wifi-config body: %s\n", body.c_str());
 
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, body);
-  if (err) {
-    server.send(400, "application/json",
-                "{\"error\":\"invalid JSON\"}");
+  // Read form-encoded fields directly (ESP32 WebServer parses these natively)
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  ssid.trim();
+  Serial.printf("wifi-config received: ssid='%s' pass='%s' (args=%d)\n",
+                ssid.c_str(), pass.c_str(), server.args());
+  for (int i = 0; i < server.args(); i++) {
+    Serial.printf("  arg[%d]: '%s' = '%s'\n", i, server.argName(i).c_str(), server.arg(i).c_str());
+  }
+
+  if (ssid.length() == 0) {
+    server.send(400, "application/json", "{\"error\":\"ssid required\"}");
     return;
   }
 
-  const char *ssid = doc["ssid"] | nullptr;
-  const char *pass = doc["pass"] | nullptr;
-  if (!ssid || strlen(ssid) == 0) {
-    server.send(400, "application/json",
-                "{\"error\":\"ssid required\"}");
+  if (!saveWifiCredentials(ssid, pass)) {
+    server.send(500, "application/json", "{\"error\":\"failed to save\"}");
     return;
   }
 
-  if (saveWifiCredentials(ssid, pass ? pass : "")) {
-    server.send(200, "application/json",
-                "{\"ok\":true,\"message\":\"Saved. Rebooting...\"}");
-    // Give the client time to receive the response before rebooting.
-    delay(800);
-    ESP.restart();
-  } else {
-    server.send(500, "application/json",
-                "{\"error\":\"failed to save\"}");
-  }
+  // Respond first, then attempt STA connection in the main loop.
+  pendingStaConnect = true;
+  server.send(200, "application/json",
+              "{\"ok\":true,\"message\":\"Saved. Connecting...\"}");
 }
 
 // ---------- Media list ----------
 
 bool loadMediaList() {
   String json;
-  String url = String(LATEST_URL_BASE) + "/api/device/media";
-  Serial.println(url.c_str());
-  showStatus("Loading media...", url);
-
-  if (!fetchJson(url, json)) {
+  bool ok = false;
+  for (int i = 0; i < 2 && !ok; i++) {
+    urlIndex = i;
+    String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
+    String url = base + "/api/device/media";
+    Serial.println(url.c_str());
+    showStatus("Loading media...", url);
+    ok = fetchJson(url, json);
+    if (!ok) {
+      Serial.printf("URL %d failed, trying fallback\n", i);
+    }
+  }
+  if (!ok) {
     showStatus("Error", "Failed to fetch media list", ST77XX_RED);
-    Serial.println("Failed to fetch media list");
+    Serial.println("Failed to fetch media list (both URLs)");
     return false;
   }
 
@@ -383,12 +682,18 @@ bool loadMediaList() {
 // ---------- Display a photo ----------
 
 bool displayPhoto(const String &publicId) {
-  String url = String(LATEST_URL_BASE) + "/api/device/photo?publicId=" +
-               urlencode(publicId);
-
+  String path = "/api/device/photo?publicId=" + urlencode(publicId);
   size_t len = 0;
-  if (!fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len)) {
-    Serial.println("Failed to fetch photo");
+  bool ok = false;
+  for (int i = 0; i < 2 && !ok; i++) {
+    urlIndex = i;
+    String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
+    String url = base + path;
+    ok = fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len);
+    if (!ok) Serial.printf("Photo URL %d failed\n", i);
+  }
+  if (!ok) {
+    Serial.println("Failed to fetch photo (both URLs)");
     return false;
   }
 
@@ -414,11 +719,17 @@ bool playVideo(const String &publicId, float duration) {
 
   for (int f = 0; f < frameCount; f++) {
     float t = (float)f / VIDEO_FPS;
-    String url = String(LATEST_URL_BASE) + "/api/device/frame?publicId=" +
-                 urlencode(publicId) + "&t=" + String(t, 2);
-
+    String path = "/api/device/frame?publicId=" + urlencode(publicId) + "&t=" + String(t, 2);
     size_t len = 0;
-    if (fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len)) {
+    bool frameOk = false;
+    for (int i = 0; i < 2 && !frameOk; i++) {
+      urlIndex = i;
+      String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
+      String url = base + path;
+      frameOk = fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len);
+      if (!frameOk) Serial.printf("Frame URL %d failed\n", i);
+    }
+    if (frameOk) {
       TJpgDec.drawJpg(0, 0, frameBuffer, len);
 
       tft.setTextSize(1);
@@ -438,6 +749,37 @@ bool playVideo(const String &publicId, float duration) {
 
   delay(1000);
   return true;
+}
+
+// ---------- Transition from AP setup to STA media mode ----------
+
+void transitionToStaMedia() {
+  Serial.println("Transitioning AP -> STA media mode...");
+  WiFi.mode(WIFI_STA);
+  if (!tryConnectSta(effectiveSsid, effectivePass, 40)) {
+    showStatus("WiFi failed", "Reverting to hotspot", ST77XX_RED);
+    delay(2000);
+    startApMode();
+    return;
+  }
+
+  sysMode = SystemMode::MEDIA_STA;
+  showStatus("WiFi connected", effectiveSsid, ST77XX_GREEN);
+  delay(1500);
+
+  if (!loadMediaList()) {
+    showStatus("No media", "Upload photos to Cloudinary first", ST77XX_RED);
+    while (true) {
+      server.handleClient();
+      delay(10);
+    }
+  }
+
+  Serial.printf("Loaded %d media items\n", mediaCount);
+  for (int i = 0; i < mediaCount; i++) {
+    Serial.printf("  [%d] %s: %s\n", i, mediaList[i].type.c_str(),
+                  mediaList[i].title.c_str());
+  }
 }
 
 // ---------- Setup / Loop ----------
@@ -465,55 +807,62 @@ void setup() {
   // Load WiFi credentials (NVS first, secrets.h fallback)
   loadWifiCredentials();
 
+  // Try STA connection using saved credentials
   showStatus("Connecting WiFi...", effectiveSsid);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(effectiveSsid.c_str(), effectivePass.c_str());
-  int retries = 0;
-  while (WiFi.status() != WL_CONNECTED && retries < 40) {
-    delay(500);
-    Serial.print(".");
-    retries++;
-  }
-  Serial.println();
+  bool staOk = tryConnectSta(effectiveSsid, effectivePass, 20);
 
-  if (WiFi.status() != WL_CONNECTED) {
-    showStatus("WiFi failed", "Use /wifi-config to change", ST77XX_RED);
-    Serial.println("WiFi connection failed; starting config web server only");
+  if (staOk) {
+    sysMode = SystemMode::MEDIA_STA;
   } else {
-    Serial.print("WiFi connected: ");
-    Serial.println(WiFi.localIP());
+    // No working STA connection -> start hotspot for phone config
+    startApMode();
   }
 
-  // Start the local config web server so a phone on the same network can
-  // change WiFi credentials via http://<esp-ip>/wifi-scan and /wifi-config
+  // Web server routes (available in both AP and STA modes)
+  server.on("/", HTTP_GET, handleRoot);
   server.on("/wifi-scan", HTTP_GET, handleWifiScan);
   server.on("/wifi-config", HTTP_POST, handleWifiConfig);
   server.begin();
-  Serial.printf("Config web server started on http://%s/\n",
-                WiFi.localIP().toString().c_str());
+  if (sysMode == SystemMode::SETUP_AP) {
+    Serial.printf("Config web server started on AP http://%s/wifi-config\n",
+                  WiFi.softAPIP().toString().c_str());
+  } else {
+    Serial.printf("Config web server started on STA http://%s/wifi-config\n",
+                  WiFi.localIP().toString().c_str());
+  }
 
-  if (WiFi.status() != WL_CONNECTED) {
-    // Can't reach media server; wait for user to reconfigure WiFi.
-    while (true) {
-      server.handleClient();
-      delay(10);
+  if (sysMode == SystemMode::MEDIA_STA) {
+    showStatus("WiFi connected", effectiveSsid, ST77XX_GREEN);
+    delay(1500);
+    if (!loadMediaList()) {
+      showStatus("No media", "Upload photos to Cloudinary first", ST77XX_RED);
+      while (true) {
+        server.handleClient();
+        delay(10);
+      }
     }
-  }
-
-  if (!loadMediaList()) {
-    showStatus("No media", "Upload photos to Cloudinary first", ST77XX_RED);
-    while (true) delay(1000);
-  }
-
-  Serial.printf("Loaded %d media items\n", mediaCount);
-  for (int i = 0; i < mediaCount; i++) {
-    Serial.printf("  [%d] %s: %s\n", i, mediaList[i].type.c_str(),
-                  mediaList[i].title.c_str());
+    Serial.printf("Loaded %d media items\n", mediaCount);
+    for (int i = 0; i < mediaCount; i++) {
+      Serial.printf("  [%d] %s: %s\n", i, mediaList[i].type.c_str(),
+                    mediaList[i].title.c_str());
+    }
   }
 }
 
 void loop() {
   server.handleClient();
+
+  // Pending STA connect from /wifi-config (AP mode -> STA media)
+  if (pendingStaConnect) {
+    pendingStaConnect = false;
+    transitionToStaMedia();
+  }
+
+  if (sysMode != SystemMode::MEDIA_STA) {
+    // In AP setup mode, just service web clients
+    delay(10);
+    return;
+  }
 
   if (mediaCount == 0) {
     delay(5000);

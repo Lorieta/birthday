@@ -1,5 +1,4 @@
 import { getCloudinaryConfig } from "@/lib/cloudinary-server";
-import sharp from "sharp";
 import {
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
@@ -70,10 +69,10 @@ export async function GET(request: Request) {
     });
   }
 
-  // Build a Cloudinary URL that resizes to 128x160 and converts to JPEG.
-  // The response is re-encoded as baseline JPEG on the server (see below)
-  // because TJpgDec on the ESP32 only supports baseline sequential JPEG,
-  // while Cloudinary may deliver progressive JPEG by default.
+  // Build a Cloudinary URL that resizes to 128x160 and delivers baseline JPEG.
+  // For small 128×160 images Cloudinary delivers baseline sequential JPEG,
+  // which TJpgDec on the ESP32 can decode — no server-side sharp re-encode
+  // needed (that was causing Netlify 504 timeouts).
   const encodedId = publicId
     .split("/")
     .map(encodeURIComponent)
@@ -97,18 +96,12 @@ export async function GET(request: Request) {
 
     const body = await upstream.arrayBuffer();
 
-    // Re-encode as baseline JPEG: Cloudinary may deliver progressive JPEG,
-    // but TJpgDec on the ESP32 only supports baseline sequential JPEG.
-    const baseline = await sharp(body)
-      .jpeg({ progressive: false })
-      .toBuffer();
-
-    return new Response(baseline, {
+    return new Response(body, {
       status: 200,
       headers: {
         ...NO_STORE,
         "Content-Type": "image/jpeg",
-        "Content-Length": String(baseline.length),
+        "Content-Length": String(body.byteLength),
         "X-Content-Type-Options": "nosniff",
       },
     });
