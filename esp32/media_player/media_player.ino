@@ -20,7 +20,7 @@
 
 #define MAX_FRAME_BYTES 45000
 #define MAX_MEDIA_ITEMS 40
-#define VIDEO_FPS       5
+#define VIDEO_FPS       10  // 10 fps = 2x faster than before (5 fps)
 #define FRAME_DELAY_MS  (1000 / VIDEO_FPS)
 
 // Access point (hotspot) credentials — phone connects here first when no
