@@ -876,6 +876,34 @@ void handleSetPhoto() {
   server.send(200, "application/json", "{\"ok\":true,\"message\":\"Photo selected\"}");
 }
 
+void handleDevicePhoto() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() != HTTP_GET) {
+    server.send(405, "text/plain", "Method not allowed");
+    return;
+  }
+  String publicId = server.arg("publicId");
+  publicId.trim();
+  if (publicId.length() == 0) {
+    server.send(400, "text/plain", "Missing publicId");
+    return;
+  }
+  // Fetch directly from Cloudinary (baseline JPEG, q_85) and serve it back
+  String url = String(CLOUDINARY_BASE) + "/" + urlencode(publicId) + ".jpg";
+  size_t len = 0;
+  bool ok = false;
+  for (int i = 0; i < 3 && !ok; i++) {
+    ok = fetchToBufferNoAuth(url, frameBuffer, MAX_FRAME_BYTES, len);
+    if (!ok) Serial.printf("device-photo fetch attempt %d failed\n", i + 1);
+  }
+  if (!ok) {
+    server.send(502, "text/plain", "Failed to fetch photo");
+    return;
+  }
+  String response((const char*)frameBuffer, len);
+  server.send(200, "image/jpeg", response);
+}
+
 // ---------- Media list ----------
 
 bool loadMediaList() {
@@ -1112,6 +1140,7 @@ void setup() {
   server.on("/wifi-scan", HTTP_GET, handleWifiScan);
   server.on("/wifi-config", HTTP_POST, handleWifiConfig);
   server.on("/api/device/media", HTTP_GET, handleDeviceMedia);
+  server.on("/api/device/photo", HTTP_GET, handleDevicePhoto);
   server.on("/api/device/set-photo", HTTP_POST, handleSetPhoto);
   server.begin();
   if (sysMode == SystemMode::SETUP_AP) {
