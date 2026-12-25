@@ -332,6 +332,61 @@ bool fetchToBuffer(const String &url, uint8_t *buf, size_t bufSize,
   return true;
 }
 
+// Same as fetchToBuffer but without the Authorization header — for fetching
+// directly from public Cloudinary URLs.
+bool fetchToBufferNoAuth(const String &url, uint8_t *buf, size_t bufSize,
+                         size_t &outLen) {
+  WiFiClientSecure secureClient;
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.setReuse(false);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  bool begun;
+  if (url.startsWith("https://")) {
+    secureClient.setInsecure();
+    begun = http.begin(secureClient, url);
+  } else {
+    sharedClient.stop();
+    begun = http.begin(sharedClient, url);
+  }
+  if (!begun) {
+    Serial.println("fetch-noauth: begin() failed");
+    return false;
+  }
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("fetch-noauth: GET returned %d (%s)\n", code,
+                  http.errorToString(code).c_str());
+    http.end();
+    sharedClient.stop();
+    return false;
+  }
+
+  int len = http.getSize();
+  if (len > 0 && (size_t)len > bufSize) {
+    Serial.printf("fetch-noauth: too big len=%d (max %u)\n", len, (unsigned)bufSize);
+    http.end();
+    sharedClient.stop();
+    return false;
+  }
+
+  BufferStream sink(buf, bufSize);
+  int written = http.writeToStream(&sink);
+  http.end();
+
+  if (written < 0 || sink.size() == 0 || sink.overflowed()) {
+    Serial.printf("fetch-noauth: stream failed written=%d size=%u\n", written,
+                  (unsigned)sink.size());
+    sharedClient.stop();
+    return false;
+  }
+  outLen = sink.size();
+  Serial.printf("fetch-noauth: got %u bytes\n", (unsigned)outLen);
+  return true;
+}
+
 bool fetchJson(const String &url, String &out) {
   WiFiClientSecure secureClient;
   HTTPClient http;
@@ -682,18 +737,19 @@ bool loadMediaList() {
 // ---------- Display a photo ----------
 
 bool displayPhoto(const String &publicId) {
-  String path = "/api/device/photo?publicId=" + urlencode(publicId);
+  // Fetch directly from Cloudinary — bypasses Netlify function timeouts.
+  // Cloudinary serves baseline JPEG for small 128×160 images, which TJpgDec
+  // on the ESP32 can decode. No auth header needed for public Cloudinary URLs.
+  String url = String(CLOUDINARY_BASE) + "/" + urlencode(publicId) + ".jpg";
+
   size_t len = 0;
   bool ok = false;
-  for (int i = 0; i < 2 && !ok; i++) {
-    urlIndex = i;
-    String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
-    String url = base + path;
-    ok = fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len);
-    if (!ok) Serial.printf("Photo URL %d failed\n", i);
+  for (int i = 0; i < 1; i++) {  // single attempt, Cloudinary is reliable
+    ok = fetchToBufferNoAuth(url, frameBuffer, MAX_FRAME_BYTES, len);
+    if (!ok) Serial.printf("Photo fetch failed\n");
   }
   if (!ok) {
-    Serial.println("Failed to fetch photo (both URLs)");
+    Serial.println("Failed to fetch photo from Cloudinary");
     return false;
   }
 
@@ -719,16 +775,18 @@ bool playVideo(const String &publicId, float duration) {
 
   for (int f = 0; f < frameCount; f++) {
     float t = (float)f / VIDEO_FPS;
-    String path = "/api/device/frame?publicId=" + urlencode(publicId) + "&t=" + String(t, 2);
-    size_t len = 0;
-    bool frameOk = false;
-    for (int i = 0; i < 2 && !frameOk; i++) {
-      urlIndex = i;
-      String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
-      String url = base + path;
-      frameOk = fetchToBuffer(url, frameBuffer, MAX_FRAME_BYTES, len);
-      if (!frameOk) Serial.printf("Frame URL %d failed\n", i);
+    // Build Cloudinary video frame URL directly (bypasses Netlify)
+    String url = String(CLOUDINARY_VIDEO_BASE);
+    // Insert so_<time> transform after "upload/"
+    int uploadPos = url.indexOf("upload/");
+    if (uploadPos >= 0) {
+      url = url.substring(0, uploadPos + 7) + "so_" + String(t, 2) + "," +
+            url.substring(uploadPos + 7);
     }
+    url += "/" + urlencode(publicId) + ".jpg";
+
+    size_t len = 0;
+    bool frameOk = fetchToBufferNoAuth(url, frameBuffer, MAX_FRAME_BYTES, len);
     if (frameOk) {
       TJpgDec.drawJpg(0, 0, frameBuffer, len);
 
