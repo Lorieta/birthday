@@ -70,9 +70,10 @@ export async function GET(request: Request) {
   }
 
   // Build a Cloudinary URL that resizes to 128x160 and delivers baseline JPEG.
+  // Redirect the client (ESP32) directly to Cloudinary instead of proxying
+  // through this serverless function — avoids Netlify function timeouts.
   // For small 128×160 images Cloudinary delivers baseline sequential JPEG,
-  // which TJpgDec on the ESP32 can decode — no server-side sharp re-encode
-  // needed (that was causing Netlify 504 timeouts).
+  // which TJpgDec on the ESP32 can decode.
   const encodedId = publicId
     .split("/")
     .map(encodeURIComponent)
@@ -80,36 +81,11 @@ export async function GET(request: Request) {
   const transform = "w_128,h_160,c_fill,f_jpg,q_auto:best";
   const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/image/upload/${transform}/${encodedId}.jpg`;
 
-  try {
-    const upstream = await fetch(cloudinaryUrl, {
-      headers: { Accept: "image/jpeg" },
-      signal: AbortSignal.timeout(8_000),
-    });
-
-    if (!upstream.ok) {
-      const status = upstream.status === 404 ? 404 : 502;
-      return new Response(
-        status === 404 ? "Photo not found." : "Could not fetch photo.",
-        { status, headers: NO_STORE },
-      );
-    }
-
-    const body = await upstream.arrayBuffer();
-
-    return new Response(body, {
-      status: 200,
-      headers: {
-        ...NO_STORE,
-        "Content-Type": "image/jpeg",
-        "Content-Length": String(body.byteLength),
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
-  } catch (error) {
-    console.error("Failed to proxy device photo:", error);
-    return new Response("Could not fetch photo.", {
-      status: 504,
-      headers: NO_STORE,
-    });
-  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      ...NO_STORE,
+      "Location": cloudinaryUrl,
+    },
+  });
 }

@@ -42,43 +42,18 @@ export async function GET(request: Request) {
     .join("/");
 
   // Extract a frame at `time` seconds, resize to 128x160, output as JPEG.
-  // so_ = start offset (seek to time), w/h/c_fill for crop+resize.
+  // Redirect the client (ESP32) directly to Cloudinary instead of proxying
+  // through this serverless function — avoids Netlify function timeouts.
   // For small 128×160 frames Cloudinary delivers baseline sequential JPEG,
-  // which TJpgDec on the ESP32 can decode — no server-side sharp re-encode
-  // needed (that was causing Netlify 504 timeouts).
+  // which TJpgDec on the ESP32 can decode.
   const transform = `so_${time.toFixed(2)},w_128,h_160,c_fill,f_jpg,q_auto:best`;
   const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/video/upload/${transform}/${encodedId}.jpg`;
 
-  try {
-    const upstream = await fetch(cloudinaryUrl, {
-      headers: { Accept: "image/jpeg" },
-      signal: AbortSignal.timeout(8_000),
-    });
-
-    if (!upstream.ok) {
-      const status = upstream.status === 404 ? 404 : 502;
-      return new Response(
-        status === 404 ? "Video not found." : "Could not extract frame.",
-        { status, headers: NO_STORE },
-      );
-    }
-
-    const body = await upstream.arrayBuffer();
-
-    return new Response(body, {
-      status: 200,
-      headers: {
-        ...NO_STORE,
-        "Content-Type": "image/jpeg",
-        "Content-Length": String(body.byteLength),
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
-  } catch (error) {
-    console.error("Failed to extract video frame:", error);
-    return new Response("Could not extract frame.", {
-      status: 504,
-      headers: NO_STORE,
-    });
-  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      ...NO_STORE,
+      "Location": cloudinaryUrl,
+    },
+  });
 }
