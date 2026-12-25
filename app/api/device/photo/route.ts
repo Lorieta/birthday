@@ -1,4 +1,6 @@
+import { getCloudinaryConfig } from "@/lib/cloudinary-server";
 import {
+  checkDeviceAuthorization,
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
   isDevicePhotoId,
@@ -8,9 +10,14 @@ import {
 const NO_STORE = { "Cache-Control": "private, no-store" };
 
 export async function GET(request: Request) {
-  const auth = request.headers.get("authorization");
-  const expected = process.env.DEVICE_TOKEN;
-  if (!expected || auth !== `Bearer ${expected}`) {
+  const authorization = checkDeviceAuthorization(request, "device");
+  if (authorization === "unconfigured") {
+    return new Response("Device access is not configured.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+  if (authorization === "unauthorized") {
     return new Response("Unauthorized.", { status: 401, headers: NO_STORE });
   }
 
@@ -60,10 +67,18 @@ export async function GET(request: Request) {
     }
   }
 
-  // Redirect to Cloudinary directly — avoid Netlify function timeouts
-  // For small 128×160 images Cloudinary delivers baseline sequential JPEG,
-  // which TJpgDec on the ESP32 can decode.
-  const cloudinaryUrl = `https://res.cloudinary.com/tbqsgij4/image/upload/w_128,h_160,c_fill,f_jpg,q_auto:best/${encodeURIComponent(publicId)}.jpg`;
+  // Redirect to Cloudinary directly — avoid Netlify function timeouts.
+  // Use q_85 (not q_auto) so Cloudinary delivers baseline sequential JPEG
+  // (SOF0), which TJpgDec on the ESP32 can decode.
+  const cloudName =
+    getCloudinaryConfig()?.cloudName ??
+    process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME ??
+    "tbqsgij4";
+  const encodedPublicId = publicId
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+  const cloudinaryUrl = `https://res.cloudinary.com/${cloudName}/image/upload/w_128,h_160,c_fill,f_jpg,q_85/${encodedPublicId}.jpg`;
 
   return new Response(null, {
     status: 302,

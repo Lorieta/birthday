@@ -1,6 +1,7 @@
 import { v2 as cloudinary } from "cloudinary";
 import { getCloudinaryConfig } from "@/lib/cloudinary-server";
 import {
+  checkDeviceAuthorization,
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
   isDevicePhotoId,
@@ -121,9 +122,14 @@ async function listDevicePhotos(
 // file header (see lib/video-duration.ts). Cached there for 30 minutes.
 
 export async function GET(request: Request) {
-  const auth = request.headers.get("authorization");
-  const expected = process.env.DEVICE_TOKEN;
-  if (!expected || auth !== `Bearer ${expected}`) {
+  const authorization = checkDeviceAuthorization(request, "device");
+  if (authorization === "unconfigured") {
+    return new Response("Device access is not configured.", {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+  if (authorization === "unauthorized") {
     return new Response("Unauthorized.", { status: 401, headers: NO_STORE });
   }
 

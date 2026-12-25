@@ -45,7 +45,7 @@ next-env.d.ts
 .netlify
 
 # ESP32 local secrets
-esp32/latest_photo/secrets.h
+esp32/*/secrets.h
 
 # ESP32 tool installers (150MB+, never commit)
 esp32/*.exe
