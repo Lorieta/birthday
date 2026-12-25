@@ -755,8 +755,9 @@ bool displayPhoto(const String &publicId) {
 
   Serial.printf("Photo fetched: %d bytes\n", len);
   TJpgDec.setSwapBytes(false);
-  TJpgDec.drawJpg(0, 0, frameBuffer, len);
-  return true;
+  uint8_t jres = TJpgDec.drawJpg(0, 0, frameBuffer, len);
+  Serial.printf("drawJpg result: %d\n", jres);
+  return jres == 0;
 }
 
 // ---------- Play a video (frame by frame) ----------
