@@ -1,4 +1,3 @@
-import { getCloudinaryConfig } from "@/lib/cloudinary-server";
 import {
   DEVICE_PHOTO_PREFIX,
   devicePhotoStore,
@@ -61,25 +60,10 @@ export async function GET(request: Request) {
     }
   }
 
-  const cfg = getCloudinaryConfig();
-  if (!cfg) {
-    return new Response("Cloudinary is not configured.", {
-      status: 503,
-      headers: NO_STORE,
-    });
-  }
-
-  // Build a Cloudinary URL that resizes to 128x160 and delivers baseline JPEG.
-  // Redirect the client (ESP32) directly to Cloudinary instead of proxying
-  // through this serverless function — avoids Netlify function timeouts.
+  // Redirect to Cloudinary directly — avoid Netlify function timeouts
   // For small 128×160 images Cloudinary delivers baseline sequential JPEG,
   // which TJpgDec on the ESP32 can decode.
-  const encodedId = publicId
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/");
-  const transform = "w_128,h_160,c_fill,f_jpg,q_auto:best";
-  const cloudinaryUrl = `https://res.cloudinary.com/${cfg.cloudName}/image/upload/${transform}/${encodedId}.jpg`;
+  const cloudinaryUrl = `https://res.cloudinary.com/tbqsgij4/image/upload/w_128,h_160,c_fill,f_jpg,q_auto:best/${encodeURIComponent(publicId)}.jpg`;
 
   return new Response(null, {
     status: 302,
