@@ -6,7 +6,7 @@
 
 // API base URLs — production first, local as fallback
 #define LATEST_URL_PRIMARY "https://hbd-maryjoy.netlify.app"
-#define LATEST_URL_FALLBACK "http://192.168.1.4:3000"
+#define LATEST_URL_FALLBACK "http://192.168.1.11:3000"
 
 // Cloudinary (direct fetch for photos/frames, bypasses Netlify function timeouts)
 #define CLOUDINARY_BASE "https://res.cloudinary.com/tbqsgij4/image/upload/w_128,h_160,c_fill,f_jpg,q_auto:best"
