@@ -52,7 +52,7 @@ export async function GET(request: Request) {
   try {
     const upstream = await fetch(cloudinaryUrl, {
       headers: { Accept: "image/jpeg" },
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(8_000),
     });
 
     if (!upstream.ok) {
