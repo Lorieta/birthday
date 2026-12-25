@@ -33,6 +33,9 @@
 #define NVS_KEY_SSID  "ssid"
 #define NVS_KEY_PASS  "pass"
 
+// NVS key for the selected photo public ID (user can pick one in config UI)
+#define NVS_KEY_PHOTO "photo"
+
 Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 
 struct MediaItem {
@@ -62,6 +65,7 @@ SystemMode sysMode = SystemMode::SETUP_AP;
 
 bool pendingStaConnect = false;   // set by /wifi-config handler
 bool staConnected = false;        // true once STA is up
+String selectedPhotoId;           // user-picked photo to display (from NVS)
 
 // ---------- TFT helpers ----------
 
@@ -144,6 +148,43 @@ bool saveWifiCredentials(const String &ssid, const String &pass) {
   effectiveSsid = ssid;
   effectivePass = pass;
   Serial.printf("Saved WiFi creds to NVS: ssid=%s\n", ssid.c_str());
+  return true;
+}
+
+String loadSelectedPhoto() {
+  if (!prefs.begin(NVS_NAMESPACE, true)) {
+    Serial.println("Failed to open NVS for read");
+    return "";
+  }
+  String id = prefs.getString(NVS_KEY_PHOTO, "");
+  prefs.end();
+  if (id.length() > 0) {
+    Serial.printf("Loaded selected photo from NVS: %s\n", id.c_str());
+  }
+  return id;
+}
+
+bool saveSelectedPhoto(const String &id) {
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    Serial.println("Failed to open NVS for write");
+    return false;
+  }
+  prefs.putString(NVS_KEY_PHOTO, id);
+  prefs.end();
+  selectedPhotoId = id;
+  Serial.printf("Saved selected photo to NVS: %s\n", id.c_str());
+  return true;
+}
+
+bool clearSelectedPhoto() {
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    Serial.println("Failed to open NVS for write");
+    return false;
+  }
+  prefs.remove(NVS_KEY_PHOTO);
+  prefs.end();
+  selectedPhotoId = "";
+  Serial.println("Cleared selected photo from NVS");
   return true;
 }
 
@@ -333,58 +374,59 @@ bool fetchToBuffer(const String &url, uint8_t *buf, size_t bufSize,
 }
 
 // Same as fetchToBuffer but without the Authorization header — for fetching
-// directly from public Cloudinary URLs.
+// directly from public Cloudinary URLs. Includes retries because some
+// Cloudinary responses can stall mid-stream (written=-11).
 bool fetchToBufferNoAuth(const String &url, uint8_t *buf, size_t bufSize,
                          size_t &outLen) {
-  WiFiClientSecure secureClient;
-  HTTPClient http;
-  http.setTimeout(15000);
-  http.setReuse(false);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  for (int attempt = 0; attempt < 3; attempt++) {
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    http.setTimeout(15000);
+    http.setReuse(false);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  bool begun;
-  if (url.startsWith("https://")) {
-    secureClient.setInsecure();
-    begun = http.begin(secureClient, url);
-  } else {
-    sharedClient.stop();
-    begun = http.begin(sharedClient, url);
-  }
-  if (!begun) {
-    Serial.println("fetch-noauth: begin() failed");
-    return false;
-  }
+    bool begun;
+    if (url.startsWith("https://")) {
+      secureClient.setInsecure();
+      begun = http.begin(secureClient, url);
+    } else {
+      sharedClient.stop();
+      begun = http.begin(sharedClient, url);
+    }
+    if (!begun) {
+      Serial.println("fetch-noauth: begin() failed");
+      sharedClient.stop();
+      if (attempt < 2) { delay(300); continue; }
+      return false;
+    }
 
-  int code = http.GET();
-  if (code != 200) {
-    Serial.printf("fetch-noauth: GET returned %d (%s)\n", code,
-                  http.errorToString(code).c_str());
+    int code = http.GET();
+    if (code != 200) {
+      Serial.printf("fetch-noauth: GET returned %d (%s)\n", code,
+                    http.errorToString(code).c_str());
+      http.end();
+      sharedClient.stop();
+      if (attempt < 2) { delay(300); continue; }
+      return false;
+    }
+
+    BufferStream sink(buf, bufSize);
+    int written = http.writeToStream(&sink);
     http.end();
+
+    if (written >= 0 && sink.size() > 0 && !sink.overflowed()) {
+      outLen = sink.size();
+      Serial.printf("fetch-noauth: got %u bytes\n", (unsigned)outLen);
+      return true;
+    }
+
+    Serial.printf("fetch-noauth: stream failed written=%d size=%u (attempt %d)\n",
+                  written, (unsigned)sink.size(), attempt + 1);
     sharedClient.stop();
+    if (attempt < 2) { delay(300); continue; }
     return false;
   }
-
-  int len = http.getSize();
-  if (len > 0 && (size_t)len > bufSize) {
-    Serial.printf("fetch-noauth: too big len=%d (max %u)\n", len, (unsigned)bufSize);
-    http.end();
-    sharedClient.stop();
-    return false;
-  }
-
-  BufferStream sink(buf, bufSize);
-  int written = http.writeToStream(&sink);
-  http.end();
-
-  if (written < 0 || sink.size() == 0 || sink.overflowed()) {
-    Serial.printf("fetch-noauth: stream failed written=%d size=%u\n", written,
-                  (unsigned)sink.size());
-    sharedClient.stop();
-    return false;
-  }
-  outLen = sink.size();
-  Serial.printf("fetch-noauth: got %u bytes\n", (unsigned)outLen);
-  return true;
+  return false;
 }
 
 bool fetchJson(const String &url, String &out) {
@@ -457,6 +499,11 @@ void handleRoot() {
   .network-bar { width: 60px; display: flex; gap: 2px; }
   .bar { width: 6px; height: 8px; background: #475569; border-radius: 2px; }
   .bar.filled { background: #22d3ee; }
+  .photo-item { padding: 10px; background: #334155; border: 2px solid #475569; border-radius: 8px; cursor: pointer; transition: all 0.2s; display: flex; flex-direction: column; align-items: center; }
+  .photo-item:hover { border-color: #64748b; }
+  .photo-item.selected { border-color: #3b82f6; background: #1e40af; }
+  .photo-thumb { width: 60px; height: 75px; background-size: cover; background-position: center; border-radius: 6px; margin-bottom: 4px; }
+  .photo-title { font-size: 11px; opacity: 0.8; text-align: center; }
   .msg { margin-top: 16px; padding: 14px; border-radius: 8px; font-size: 14px; font-weight: 500; display: none; }
   .msg.success { background: #166534; color: #fff; border: 1px solid #16a34a; }
   .msg.error { background: #7f1d1d; color: #fff; border: 1px solid #dc2626; }
@@ -494,6 +541,13 @@ void handleRoot() {
   <div id="msg" class="msg"></div>
 
   <div id="debugInfo" style="margin-top:12px; font-size:11px; opacity:0.5; font-family: monospace;"></div>
+
+  <div class="card">
+    <p>Display Photo</p>
+    <div id="photoStatus" style="font-size:13px; opacity:0.7; margin-top:8px;"></div>
+    <div id="photoList" style="margin-top:8px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;"></div>
+    <button id="setPhotoBtn" type="button" onclick="savePhotoSelection()">Set as Display Photo</button>
+  </div>
 
 <script>
 const scanBtn = document.getElementById('scanBtn');
@@ -637,6 +691,101 @@ try {
   }
 } catch(e) {}
 scanNetworks();
+
+// ---------- Photo gallery ----------
+const photoGallery = document.getElementById('photoGallery');
+const photoList = document.getElementById('photoList');
+const selectedPhotoInput = document.getElementById('selectedPhoto');
+let photos = [];
+let selectedPhotoIdJs = '';
+
+async function loadPhotos() {
+  photoList.innerHTML = '<div style="padding:12px; font-size:13px; opacity:0.6;">Loading photos\u2026</div>';
+  try {
+    const res = await fetch('/api/device/media', { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error('Media list failed: ' + res.status);
+    const data = await res.json();
+    photos = data.items || [];
+    renderPhotos();
+    document.getElementById('photoStatus').textContent = photos.length + ' photo' + (photos.length !== 1 ? 's' : '') + ' available';
+  } catch (e) {
+    document.getElementById('photoStatus').textContent = 'Photo load failed: ' + e.message;
+    photoList.innerHTML = '<div style="padding:12px; font-size:13px; color:#dc2626;">Could not load photos. Make sure device has internet access.</div>';
+  }
+}
+
+function renderPhotos() {
+  photoList.innerHTML = '';
+  if (photos.length === 0) {
+    photoList.innerHTML = '<div style="padding:12px; font-size:13px; opacity:0.6;">No photos found.</div>';
+    return;
+  }
+  photos.forEach(p => {
+    if (p.type !== 'photo') return;
+    const el = document.createElement('div');
+    el.className = 'photo-item' + (p.id === selectedPhotoIdJs ? ' selected' : '');
+    el.innerHTML = '<div class="photo-thumb" style="background-image:url(\'/api/device/photo?publicId=' + encodeURIComponent(p.id) + '\')"></div><div class="photo-title">' + escapeHtml(p.title) + '</div>';
+    el.onclick = function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectPhoto(p.id, el);
+    };
+    el.ontouchend = function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectPhoto(p.id, el);
+    };
+    photoList.appendChild(el);
+  });
+}
+
+function selectPhoto(id, el) {
+  selectedPhotoIdJs = id;
+  document.querySelectorAll('.photo-item').forEach(n => n.classList.remove('selected'));
+  el.classList.add('selected');
+  if (selectedPhotoInput) selectedPhotoInput.value = id;
+  showMessage('Selected photo: ' + escapeHtml(id));
+  document.getElementById('photoStatus').textContent = 'Will set: ' + escapeHtml(id);
+}
+
+async function savePhotoSelection() {
+  const id = selectedPhotoIdJs || (selectedPhotoInput ? selectedPhotoInput.value : '');
+  if (!id) { showMessage('Please select a photo first.', 'error'); return; }
+  const btn = document.getElementById('setPhotoBtn');
+  btn.disabled = true;
+  btn.textContent = 'Saving\u2026';
+  try {
+    const res = await fetch('/api/device/set-photo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: 'id=' + encodeURIComponent(id)
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showMessage(data.message || 'Photo saved. It will display on boot.', 'success');
+      btn.textContent = 'Set as Display Photo';
+    } else {
+      showMessage(data.error || 'Save failed (' + res.status + ')', 'error');
+      btn.disabled = false;
+      btn.textContent = 'Set as Display Photo';
+    }
+  } catch (e) {
+    showMessage('Could not save: ' + e.message, 'error');
+    btn.disabled = false;
+    btn.textContent = 'Set as Display Photo';
+  }
+}
+
+// Restore selected photo from localStorage
+try {
+  const lsPhoto = localStorage.getItem('esp32_photo');
+  if (lsPhoto) {
+    selectedPhotoIdJs = lsPhoto;
+    if (selectedPhotoInput) selectedPhotoInput.value = lsPhoto;
+    document.getElementById('photoStatus').textContent = 'Will set: ' + escapeHtml(lsPhoto);
+  }
+} catch(e) {}
+loadPhotos();
 </script>
 </body>
 </html>
@@ -679,6 +828,52 @@ void handleWifiConfig() {
   pendingStaConnect = true;
   server.send(200, "application/json",
               "{\"ok\":true,\"message\":\"Saved. Connecting...\"}");
+}
+
+void handleDeviceMedia() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() != HTTP_GET) {
+    server.send(405, "text/plain", "Method not allowed");
+    return;
+  }
+  String json;
+  bool ok = false;
+  for (int i = 0; i < 2 && !ok; i++) {
+    String base = (i == 0) ? String(LATEST_URL_PRIMARY) : String(LATEST_URL_FALLBACK);
+    String url = base + "/api/device/media";
+    Serial.printf("device-media: fetching %s\n", url.c_str());
+    ok = fetchJson(url, json);
+    if (!ok) {
+      Serial.printf("device-media: URL %d failed\n", i);
+    }
+  }
+  if (!ok) {
+    server.send(502, "application/json", "{\"error\":\"failed to fetch media list\"}");
+    return;
+  }
+  server.send(200, "application/json", json);
+}
+
+void handleSetPhoto() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() != HTTP_POST) {
+    server.send(405, "text/plain", "Method not allowed");
+    return;
+  }
+  String id = server.arg("id");
+  id.trim();
+  Serial.printf("set-photo received: id='%s'\n", id.c_str());
+  if (id.length() == 0) {
+    // Clear selection
+    clearSelectedPhoto();
+    server.send(200, "application/json", "{\"ok\":true,\"message\":\"Photo selection cleared\"}");
+    return;
+  }
+  if (!saveSelectedPhoto(id)) {
+    server.send(500, "application/json", "{\"error\":\"failed to save photo selection\"}");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":true,\"message\":\"Photo selected\"}");
 }
 
 // ---------- Media list ----------
@@ -839,6 +1034,38 @@ void transitionToStaMedia() {
     Serial.printf("  [%d] %s: %s\n", i, mediaList[i].type.c_str(),
                   mediaList[i].title.c_str());
   }
+
+  // If user selected a specific photo, display it directly instead of cycling
+  if (selectedPhotoId.length() > 0) {
+    int foundIdx = -1;
+    for (int i = 0; i < mediaCount; i++) {
+      if (mediaList[i].id == selectedPhotoId) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx >= 0) {
+      currentIndex = foundIdx;
+      Serial.printf("Displaying selected photo: %s\n", selectedPhotoId.c_str());
+      showStatus("Displaying photo", mediaList[foundIdx].title, ST77XX_GREEN);
+      delay(1500);
+      bool ok = false;
+      if (mediaList[foundIdx].type == "photo") {
+        ok = displayPhoto(mediaList[foundIdx].id);
+      }
+      if (!ok) {
+        showStatus("Error", "Failed to load selected photo", ST77XX_RED);
+        delay(3000);
+      }
+      while (true) {
+        server.handleClient();
+        delay(50);
+      }
+    } else {
+      Serial.printf("Selected photo %s not found in media list, cycling all\n",
+                    selectedPhotoId.c_str());
+    }
+  }
 }
 
 // ---------- Setup / Loop ----------
@@ -866,6 +1093,9 @@ void setup() {
   // Load WiFi credentials (NVS first, secrets.h fallback)
   loadWifiCredentials();
 
+  // Load selected photo (if user picked one in config UI)
+  selectedPhotoId = loadSelectedPhoto();
+
   // Try STA connection using saved credentials
   showStatus("Connecting WiFi...", effectiveSsid);
   bool staOk = tryConnectSta(effectiveSsid, effectivePass, 20);
@@ -881,6 +1111,8 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/wifi-scan", HTTP_GET, handleWifiScan);
   server.on("/wifi-config", HTTP_POST, handleWifiConfig);
+  server.on("/api/device/media", HTTP_GET, handleDeviceMedia);
+  server.on("/api/device/set-photo", HTTP_POST, handleSetPhoto);
   server.begin();
   if (sysMode == SystemMode::SETUP_AP) {
     Serial.printf("Config web server started on AP http://%s/wifi-config\n",
@@ -904,6 +1136,39 @@ void setup() {
     for (int i = 0; i < mediaCount; i++) {
       Serial.printf("  [%d] %s: %s\n", i, mediaList[i].type.c_str(),
                     mediaList[i].title.c_str());
+    }
+
+    // If user selected a specific photo, display it directly instead of cycling
+    if (selectedPhotoId.length() > 0) {
+      int foundIdx = -1;
+      for (int i = 0; i < mediaCount; i++) {
+        if (mediaList[i].id == selectedPhotoId) {
+          foundIdx = i;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        currentIndex = foundIdx;
+        Serial.printf("Displaying selected photo: %s\n", selectedPhotoId.c_str());
+        showStatus("Displaying photo", mediaList[foundIdx].title, ST77XX_GREEN);
+        delay(1500);
+        bool ok = false;
+        if (mediaList[foundIdx].type == "photo") {
+          ok = displayPhoto(mediaList[foundIdx].id);
+        }
+        if (!ok) {
+          showStatus("Error", "Failed to load selected photo", ST77XX_RED);
+          delay(3000);
+        }
+        // Stay on this photo
+        while (true) {
+          server.handleClient();
+          delay(50);
+        }
+      } else {
+        Serial.printf("Selected photo %s not found in media list, cycling all\n",
+                      selectedPhotoId.c_str());
+      }
     }
   }
 }
